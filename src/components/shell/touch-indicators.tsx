@@ -115,28 +115,87 @@ export function TouchIndicators() {
         { duration: 320, easing: "ease-out", fill: "forwards" },
       );
       fade.finished.then(() => setTimeout(() => el.remove(), 120)).catch(() => el.remove());
+      setTimeout(() => el.remove(), 900);
+    };
+
+    // Last time each finger was seen, so a dot can never outlive its touch.
+    const seen = new Map<number, number>();
+    // Touch events keep targeting the element the finger first landed on. If React removes
+    // that element mid-touch (a menu item closing, a button swapping), its touchend no longer
+    // bubbles to window, so we also listen on the target itself.
+    const targets = new Set<EventTarget>();
+
+    const drop = (id: number, x?: number, y?: number) => {
+      const el = dots.get(id);
+      dots.delete(id);
+      seen.delete(id);
+      if (!el) return;
+      if (x !== undefined && y !== undefined) place(el, x, y);
+      release(el);
+    };
+    const dropAll = () => {
+      for (const id of Array.from(dots.keys())) drop(id);
+      untrack();
+    };
+    const untrack = () => {
+      targets.forEach((t) => {
+        t.removeEventListener("touchmove", onMove as EventListener, opts);
+        t.removeEventListener("touchend", onEnd as EventListener, opts);
+        t.removeEventListener("touchcancel", onEnd as EventListener, opts);
+      });
+      targets.clear();
+    };
+    const track = (t: EventTarget | null) => {
+      if (!t || targets.has(t)) return;
+      targets.add(t);
+      t.addEventListener("touchmove", onMove as EventListener, opts);
+      t.addEventListener("touchend", onEnd as EventListener, opts);
+      t.addEventListener("touchcancel", onEnd as EventListener, opts);
+    };
+    // Any dot whose finger is no longer on the screen gets released (covers lost touchend/cancel).
+    const reconcile = (e: TouchEvent) => {
+      const live = new Set(Array.from(e.touches, (t) => t.identifier));
+      for (const id of Array.from(dots.keys())) if (!live.has(id)) drop(id);
+      if (live.size === 0) untrack();
     };
 
     const onStart = (e: TouchEvent) => {
+      reconcile(e);
+      const now = performance.now();
       for (const t of Array.from(e.changedTouches)) {
         dots.get(t.identifier)?.remove();
         dots.set(t.identifier, makeDot(t.clientX, t.clientY));
+        seen.set(t.identifier, now);
+        track(t.target);
       }
     };
     const onMove = (e: TouchEvent) => {
-      for (const t of Array.from(e.changedTouches)) {
-        const el = dots.get(t.identifier);
-        if (el) place(el, t.clientX, t.clientY);
-      }
-    };
-    const onEnd = (e: TouchEvent) => {
+      const now = performance.now();
       for (const t of Array.from(e.changedTouches)) {
         const el = dots.get(t.identifier);
         if (!el) continue;
-        dots.delete(t.identifier);
         place(el, t.clientX, t.clientY);
-        release(el);
+        seen.set(t.identifier, now);
       }
+    };
+    const onEnd = (e: TouchEvent) => {
+      for (const t of Array.from(e.changedTouches)) drop(t.identifier, t.clientX, t.clientY);
+      reconcile(e);
+    };
+
+    // Safety net: iOS can swallow both touchend and touchcancel (long-press callouts, drag
+    // and drop, system gestures). A dot that hasn't moved for a few seconds fades out.
+    const STALE_MS = 3000;
+    let watchdog = 0;
+    const sweep = () => {
+      const now = performance.now();
+      seen.forEach((t, id) => {
+        if (now - t > STALE_MS) drop(id);
+      });
+      if (dots.size === 0) untrack();
+    };
+    const onHide = () => {
+      if (document.visibilityState === "hidden") dropAll();
     };
 
     const opts: AddEventListenerOptions = { passive: true, capture: true };
@@ -148,6 +207,11 @@ export function TouchIndicators() {
       window.addEventListener("touchmove", onMove, opts);
       window.addEventListener("touchend", onEnd, opts);
       window.addEventListener("touchcancel", onEnd, opts);
+      window.addEventListener("contextmenu", dropAll, opts);
+      window.addEventListener("blur", dropAll);
+      window.addEventListener("pagehide", dropAll);
+      document.addEventListener("visibilitychange", onHide);
+      watchdog = window.setInterval(sweep, 500);
     };
     const detach = () => {
       if (!active) return;
@@ -156,8 +220,15 @@ export function TouchIndicators() {
       window.removeEventListener("touchmove", onMove, opts);
       window.removeEventListener("touchend", onEnd, opts);
       window.removeEventListener("touchcancel", onEnd, opts);
+      window.removeEventListener("contextmenu", dropAll, opts);
+      window.removeEventListener("blur", dropAll);
+      window.removeEventListener("pagehide", dropAll);
+      document.removeEventListener("visibilitychange", onHide);
+      window.clearInterval(watchdog);
+      untrack();
       dots.forEach((el) => el.remove());
       dots.clear();
+      seen.clear();
       layer?.remove();
       layer = null;
     };
